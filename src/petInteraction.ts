@@ -31,9 +31,6 @@ export type PetInteractionEvent =
       active: boolean;
       vx?: number;
       vy?: number;
-    }
-  | {
-      kind: 'callName';
     };
 
 export interface PetInteractionTarget {
@@ -47,7 +44,6 @@ export interface PetInteractionTarget {
   triggerWakeDemo(): void;
   applyRemotePet(zone: 'head' | 'chin', petX?: number): void;
   applyRemoteTap(zone: PetTapZone): void;
-  callCatByName?(): void;
   setDragging(dragging: boolean, velX?: number): void;
   updateDragVelocity(velX: number, velY?: number): void;
 }
@@ -118,9 +114,6 @@ export function applyPetInteraction(
       } else {
         target.setDragging(Boolean(ev.active));
       }
-      break;
-    case 'callName':
-      target.callCatByName?.();
       break;
   }
 }

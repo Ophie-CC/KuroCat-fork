@@ -1,13 +1,11 @@
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_os = "linux"))]
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
-const OFFICIAL_API_LATEST: &str = "https://kurocat.org/releases/latest.json";
-const QIANYI_API_LATEST: &str = "https://qianyi.one/kurocat/releases/latest.json";
-const REPO_API_LATEST: &str = "https://api.github.com/repos/qianyiai/KuroCat/releases/latest";
-const REPO_RELEASES_PAGE: &str = "https://github.com/qianyiai/KuroCat/releases/latest";
+// Fork build: update check targets this repo's GitHub Releases only (upstream CDN mirrors removed)
+const REPO_API_LATEST: &str = "https://api.github.com/repos/Ophie-CC/KuroCat-fork/releases/latest";
+const REPO_RELEASES_PAGE: &str = "https://github.com/Ophie-CC/KuroCat-fork/releases/latest";
 
 const BG_UPDATE_INITIAL_DELAY_SECS: u64 = 8;
 const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
@@ -122,12 +120,6 @@ fn detect_install_kind() -> &'static str {
     }
     #[cfg(target_os = "linux")]
     {
-        if cfg!(feature = "kylin-v10") {
-            if cfg!(target_arch = "aarch64") {
-                return "linux-kylin-v10-deb-arm64";
-            }
-            return "linux-kylin-v10-deb-amd64";
-        }
         if cfg!(target_arch = "aarch64") {
             return "linux-deb-arm64";
         }
@@ -199,25 +191,11 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
                     .iter()
                     .find(|a| a.name.to_ascii_lowercase().ends_with("-macos-universal.dmg"))
             }),
-        "linux-kylin-v10-deb-arm64" => assets.iter().find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.ends_with(".deb")
-                && n.contains("kylin-v10")
-                && (n.contains("arm64") || n.contains("aarch64"))
-        }),
-        "linux-kylin-v10-deb-amd64" => assets.iter().find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.ends_with(".deb")
-                && n.contains("kylin-v10")
-                && (n.contains("amd64") || n.contains("x86_64"))
-        }),
         "linux-deb-arm64" => assets
             .iter()
             .find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.ends_with(".deb")
-                    && !n.contains("kylin-v10")
-                    && (n.contains("arm64") || n.contains("aarch64"))
+                n.ends_with(".deb") && (n.contains("arm64") || n.contains("aarch64"))
             })
             .or_else(|| {
                 assets.iter().find(|a| {
@@ -229,9 +207,7 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
             .iter()
             .find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.ends_with(".deb")
-                    && !n.contains("kylin-v10")
-                    && (n.contains("amd64") || n.contains("x86_64"))
+                n.ends_with(".deb") && (n.contains("amd64") || n.contains("x86_64"))
             })
             .or_else(|| {
                 assets.iter().find(|a| {
@@ -651,16 +627,7 @@ fn fetch_json_from_url(url: &str, accept: Option<&str>, timeout_ms: i32) -> Resu
 
 #[cfg(windows)]
 fn fetch_latest_release_json() -> Result<String, String> {
-    // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
-    let hdrs = Some("Accept: application/json\r\nCache-Control: no-cache\r\n");
-    for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        if let Ok(text) = fetch_json_from_url(url, hdrs, 8_000) {
-            if serde_json::from_str::<GhRelease>(&text).is_ok() {
-                return Ok(text);
-            }
-        }
-    }
-    // Fallback: official GitHub Releases API
+    // Fork: query this repo's GitHub Releases API only
     fetch_json_from_url(
         REPO_API_LATEST,
         Some("Accept: application/vnd.github+json\r\n"),
@@ -713,15 +680,7 @@ fn fetch_json_from_url(url: &str, accept: &str, connect_secs: &str, max_secs: &s
 
 #[cfg(not(windows))]
 fn fetch_latest_release_json() -> Result<String, String> {
-    // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
-    for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        if let Ok(text) = fetch_json_from_url(url, "Accept: application/json", "5", "9") {
-            if serde_json::from_str::<GhRelease>(&text).is_ok() {
-                return Ok(text);
-            }
-        }
-    }
-    // Fallback: official GitHub Releases API
+    // Fork: query this repo's GitHub Releases API only
     fetch_json_from_url(REPO_API_LATEST, "Accept: application/vnd.github+json", "10", "20")
 }
 
@@ -755,6 +714,56 @@ pub fn check_latest_update() -> Result<UpdateInfo, String> {
     };
     store_cached_update_info(&info);
     Ok(info)
+}
+
+fn source_checkout() -> Option<&'static std::path::Path> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .filter(|root| root.join(".git").exists() && root.join("scripts/update.mjs").is_file())
+}
+
+pub fn check_manual_update() -> Result<UpdateInfo, String> {
+    let Some(root) = source_checkout() else {
+        return check_latest_update();
+    };
+    static SOURCE_SYNC: Mutex<()> = Mutex::new(());
+    let _sync = SOURCE_SYNC
+        .try_lock()
+        .map_err(|_| "源码同步已在进行中".to_string())?;
+
+    let mut command = std::process::Command::new("node");
+    command.arg(root.join("scripts/update.mjs")).current_dir(root);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let output = command.output().map_err(|err| format!("无法启动源码同步: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("源码同步失败: {}", detail.trim()));
+    }
+    let message = match String::from_utf8_lossy(&output.stdout).trim() {
+        "updated" => "源码已同步。请重启开发进程以载入变更。",
+        "unchanged" => "已检查 GitHub，当前源码无需更新。",
+        _ => return Err("源码同步未返回可识别的结果".to_string()),
+    };
+
+    Ok(UpdateInfo {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: CURRENT_VERSION.to_string(),
+        has_update: false,
+        release_url: REPO_RELEASES_PAGE.to_string(),
+        asset_name: None,
+        download_url: None,
+        asset_sha256: None,
+        asset_size: None,
+        install_kind: "source-checkout".to_string(),
+        notes_summary: message.to_string(),
+    })
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, info: Option<UpdateInfo>) {
@@ -1223,6 +1232,9 @@ fn sleep_interval_with_wake_detect(target_secs: u64) {
 }
 
 pub fn start_background_update_checker(app: AppHandle) {
+    if source_checkout().is_some() {
+        return;
+    }
     std::thread::spawn(move || {
         // Gentle initial delay after launch so startup stays instant & quiet
         std::thread::sleep(std::time::Duration::from_secs(BG_UPDATE_INITIAL_DELAY_SECS));
@@ -1310,52 +1322,6 @@ mod tests {
     }
 
     #[test]
-    fn select_asset_distinguishes_linux_standard_and_kylin_v10() {
-        let assets = vec![
-            GhAsset {
-                name: "KuroCat-v5.1.7-kylin-v10-arm64.deb".to_string(),
-                browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-kylin-v10-arm64.deb".to_string(),
-                size: Some(3200000),
-                digest: None,
-            },
-            GhAsset {
-                name: "KuroCat-v5.1.7-kylin-v10-amd64.deb".to_string(),
-                browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-kylin-v10-amd64.deb".to_string(),
-                size: Some(3200000),
-                digest: None,
-            },
-            GhAsset {
-                name: "KuroCat-v5.1.7-linux-arm64.deb".to_string(),
-                browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-linux-arm64.deb".to_string(),
-                size: Some(3500000),
-                digest: None,
-            },
-            GhAsset {
-                name: "KuroCat-v5.1.7-linux-amd64.deb".to_string(),
-                browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-linux-amd64.deb".to_string(),
-                size: Some(3500000),
-                digest: None,
-            },
-        ];
-        assert_eq!(
-            select_asset(&assets, "linux-kylin-v10-deb-arm64").map(|a| a.name.as_str()),
-            Some("KuroCat-v5.1.7-kylin-v10-arm64.deb")
-        );
-        assert_eq!(
-            select_asset(&assets, "linux-kylin-v10-deb-amd64").map(|a| a.name.as_str()),
-            Some("KuroCat-v5.1.7-kylin-v10-amd64.deb")
-        );
-        assert_eq!(
-            select_asset(&assets, "linux-deb-arm64").map(|a| a.name.as_str()),
-            Some("KuroCat-v5.1.7-linux-arm64.deb")
-        );
-        assert_eq!(
-            select_asset(&assets, "linux-deb-amd64").map(|a| a.name.as_str()),
-            Some("KuroCat-v5.1.7-linux-amd64.deb")
-        );
-    }
-
-    #[test]
     fn select_asset_distinguishes_win7_x64_and_x86() {
         let assets = vec![
             GhAsset {
@@ -1406,11 +1372,11 @@ mod tests {
     #[test]
     fn http_url_parser_handles_github_endpoints() {
         let (https, host, port, path) =
-            parse_http_url("https://api.github.com/repos/qianyiai/KuroCat/releases/latest").unwrap();
+            parse_http_url("https://api.github.com/repos/Ophie-CC/KuroCat-fork/releases/latest").unwrap();
         assert!(https);
         assert_eq!(host, "api.github.com");
         assert_eq!(port, 443);
-        assert_eq!(path, "/repos/qianyiai/KuroCat/releases/latest");
+        assert_eq!(path, "/repos/Ophie-CC/KuroCat-fork/releases/latest");
 
         let (https2, host2, port2, path2) =
             parse_http_url("http://127.0.0.1:8080/dl?v=1").unwrap();

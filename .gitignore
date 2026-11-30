@@ -3,10 +3,12 @@ dist/
 dist-web/
 src-tauri/target/
 src-tauri/target-win7/
-src-kylin/target/
 *.exe
 *.msi
 *.log
+*.rej
+*.orig
+/{{pkgetc}}/
 .DS_Store
 Thumbs.db
 __pycache__/
@@ -19,3 +21,6 @@ android/app/src/main/assets/web/
 *.keystore
 *.apk
 *.aab
+
+/src-tauri/gen/schemas/*-schema.json
+!/src-tauri/gen/schemas/desktop-schema.json

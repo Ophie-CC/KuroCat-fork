@@ -3,21 +3,18 @@ import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
-import { DEFAULT_BUILTIN_CATS, type CatSkinConfig } from './catSkins';
 import {
-  isNameTagMaterial,
-  resolveCatNameTagEntry,
-  sanitizeTagName,
-  type CatNameTagEntry,
-  type CatNameTagMap,
-  type NameTagMaterial,
-} from './catNameTag';
+  DEFAULT_BUILTIN_CATS,
+  resolveCustomSkin,
+  type CatPattern,
+  type CatSpot,
+  type CatSkinConfig,
+} from './catSkins';
 import type { TreatFlavor } from './treatTypes';
 import { isKeyboardLayoutId, normalizeKeyboardLayout, type KeyboardLayoutId } from './keyboardLayout';
 import {
   applyDomTranslations,
   isMacPlatform,
-  isWindowsPlatform,
   localizeBreedName,
   normalizeLanguageSetting,
   setActiveLocale,
@@ -27,8 +24,6 @@ import {
 interface AppSettings {
   x: number | null;
   y: number | null;
-  displayId?: string | null;
-  windowsDisplayId?: string | null;
   scale: number;
   opacity?: number;
   alwaysOnTop: boolean;
@@ -63,7 +58,6 @@ interface AppSettings {
   liveHidePet?: boolean;
   renderMode?: '2d' | '3d';
   collarColor?: 'none' | 'red' | 'blue' | 'pink' | 'green';
-  catNameTags?: CatNameTagMap;
   headphoneMode?: 'auto' | 'on' | 'off';
   tabletMode?: 'auto' | 'mouse' | 'tablet';
   gamepadMode?: 'auto' | 'off' | 'on';
@@ -99,25 +93,7 @@ interface AdminStatus {
   macInputDiag?: boolean;
 }
 
-interface PetRuntimeStatus {
-  visible: boolean;
-  pausedGuard: boolean;
-}
-
-interface DisplayOption {
-  id: string;
-  name: string;
-  index: number;
-  primary: boolean;
-}
-
-interface DisplaySelectorState {
-  supported: boolean;
-  selectedId: string | null;
-  displays: DisplayOption[];
-}
-
-type MenuTabId = 'appearance' | 'interact' | 'system';
+type MenuTabId = 'appearance' | 'skin' | 'interact' | 'system';
 type InteractSectionId = 'keyboard' | 'peripherals' | 'emotions' | 'companion';
 
 const BREED_COLLAPSED_STORAGE_KEY = 'kurocat_breed_collapsed';
@@ -208,7 +184,6 @@ let settings: AppSettings = {
   liveHidePet: false,
   renderMode: '3d',
   collarColor: 'none',
-  catNameTags: {},
   headphoneMode: 'off',
   tabletMode: 'auto',
   gamepadMode: 'auto',
@@ -234,17 +209,14 @@ let shouldScrollActiveBreed = true;
 let settingsPatchSeq = 0;
 let padUnavailable = false;
 let adminStatus: AdminStatus = { supported: false, elevated: false, macInputDiag: false };
-let petRuntimeStatus: PetRuntimeStatus = { visible: true, pausedGuard: false };
-let displaySelectorState: DisplaySelectorState = {
-  supported: false,
-  selectedId: null,
-  displays: [],
-};
 let pauseHotkeyStatus: 'active' | 'conflict' | 'disabled' = 'active';
 let recordingPauseHotkey = false;
-let nameTagComposing = false;
-let nameTagDebounceTimer: number | null = null;
-let lastSyncedTagBreed = '';
+let draftSkin: CatSkinConfig | null = null;
+// 本轮调色起点，「放弃」回到此处，「重置」回到出厂外观
+let skinBaseline: CatSkinConfig | null = null;
+let armedField: string | null = null;
+let skinBusy = false;
+let skinDraftDirty = false;
 
 const menuEl = document.getElementById('context-menu') as HTMLDivElement;
 const tabBodyEl = document.getElementById('menu-tab-body') as HTMLDivElement | null;
@@ -252,6 +224,7 @@ const breedCardEl = document.getElementById('breed-card') as HTMLElement | null;
 const btnBreedCollapseEl = document.getElementById('btn-breed-collapse') as HTMLButtonElement | null;
 const breedActivePreviewEl = document.getElementById('breed-active-preview') as HTMLSpanElement | null;
 const breedPillsEl = document.getElementById('breed-pills') as HTMLDivElement;
+const skinEditorEl = document.getElementById('skin-editor') as HTMLDivElement | null;
 const breedCountEl = document.getElementById('breed-count') as HTMLSpanElement | null;
 const scaleSliderEl = document.getElementById('scale-slider') as HTMLInputElement;
 const scaleValueEl = document.getElementById('scale-value') as HTMLButtonElement;
@@ -269,11 +242,6 @@ const emotionsSummaryPillEl = document.getElementById('emotions-summary-pill') a
 const treatFedBadgeEl = document.getElementById('treat-fed-badge') as HTMLSpanElement | null;
 const btnOpenTailPickerEl = document.getElementById('btn-open-tail-picker') as HTMLButtonElement | null;
 const langSelectEl = document.getElementById('lang-select') as HTMLSelectElement | null;
-const petStatusBannerEl = document.getElementById('pet-status-banner') as HTMLDivElement | null;
-const petStatusTextEl = document.getElementById('pet-status-text') as HTMLSpanElement | null;
-const btnPetStatusRestoreEl = document.getElementById('btn-pet-status-restore') as HTMLButtonElement | null;
-const displaySelectRowEl = document.getElementById('display-select-row') as HTMLDivElement | null;
-const displaySelectEl = document.getElementById('display-select') as HTMLSelectElement | null;
 const btnHeaderAdminEl = document.getElementById('btn-header-admin') as HTMLButtonElement | null;
 const btnRestartAdminEl = document.getElementById('btn-restart-admin') as HTMLButtonElement | null;
 const adminRestartLabelEl = document.getElementById('admin-restart-label') as HTMLSpanElement | null;
@@ -293,10 +261,6 @@ const emotionHotkeysKbdEl = document.getElementById('emotion-hotkeys-kbd') as HT
 const btnPauseHotkeyEl = document.getElementById('btn-pause-hotkey') as HTMLButtonElement | null;
 const btnPauseHotkeyClearEl = document.getElementById('btn-pause-hotkey-clear') as HTMLButtonElement | null;
 const pauseHotkeyHintEl = document.getElementById('pause-hotkey-hint') as HTMLDivElement | null;
-const nameTagRowEl = document.getElementById('nametag-row') as HTMLDivElement | null;
-const nameTagInputEl = document.getElementById('nametag-input') as HTMLInputElement | null;
-const nameTagClearBtnEl = document.getElementById('nametag-clear-btn') as HTMLButtonElement | null;
-const nameTagMatRowEl = document.getElementById('nametag-mat-row') as HTMLDivElement | null;
 
 const STANDALONE_HOTKEY_CODES = new Set([
   'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'Pause', 'ScrollLock',
@@ -626,64 +590,232 @@ function setToggleSwitch(id: string, on: boolean): void {
   el.setAttribute('aria-checked', on ? 'true' : 'false');
 }
 
-function syncPetRuntimeUI(): void {
-  setToggleSwitch('sw-pet-visible', petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard);
-  setToggleSwitch('sw-pause-guard', petRuntimeStatus.pausedGuard);
+const SKIN_COLOR_FIELDS: Array<{ field: string; label: string }> = [
+  { field: 'furColor', label: '毛色' },
+  { field: 'furSecondaryColor', label: '毛色 2' },
+  { field: 'outlineColor', label: '描边' },
+  { field: 'stripeColor', label: '条纹' },
+  { field: 'maskColor', label: '面部掩' },
+  { field: 'bellyBibColor', label: '腹部白' },
+  { field: 'calicoPatchColor', label: '三花块' },
+  { field: 'earOuterColor', label: '耳外' },
+  { field: 'earInnerColor', label: '耳内' },
+  { field: 'tailColor', label: '尾色' },
+  { field: 'eyeColorTop', label: '瞳上' },
+  { field: 'eyeColorBottom', label: '瞳下' },
+  { field: 'pupilColor', label: '瞳孔' },
+  { field: 'squintColor', label: '眯眼' },
+  { field: 'noseColor', label: '鼻色' },
+  { field: 'blushColor', label: '腮红' },
+  { field: 'pawColor', label: '爪色' },
+  { field: 'accentColor', label: '强调色' },
+  { field: 'accentSideColor', label: '强调色 2' },
+];
 
-  if (petStatusBannerEl) {
-    const showBanner = petRuntimeStatus.pausedGuard || !petRuntimeStatus.visible;
-    petStatusBannerEl.classList.toggle('hidden', !showBanner);
-    petStatusBannerEl.classList.toggle('is-paused', petRuntimeStatus.pausedGuard);
-    if (petStatusTextEl) {
-      const statusText = t(
-        petRuntimeStatus.pausedGuard ? 'menu.pet_paused_banner' : 'menu.pet_hidden_banner',
-      );
-      petStatusTextEl.textContent = statusText;
-      petStatusTextEl.title = statusText;
-    }
-    if (btnPetStatusRestoreEl) {
-      btnPetStatusRestoreEl.textContent = t(
-        petRuntimeStatus.pausedGuard ? 'menu.resume_pet_btn' : 'menu.show_pet_btn',
-      );
-    }
+const SKIN_PATTERNS: CatPattern[] = ['solid', 'bicolor', 'tuxedo', 'tabby', 'calico', 'siamese'];
+
+const SKIN_PATTERN_LABELS: Record<CatPattern, string> = {
+  solid: '纯色',
+  bicolor: '双色',
+  tuxedo: '燕尾服',
+  tabby: '虎斑',
+  calico: '三花',
+  siamese: '重点色',
+};
+
+const SKIN_TOGGLES: Array<{ field: string; label: string }> = [
+  { field: 'tailStripes', label: '环纹尾' },
+  { field: 'eyeCatchlight', label: '眼神光' },
+];
+
+const SPOT_PARTS: Array<{ part: string; label: string }> = [
+  { part: 'head', label: '+ 头部' },
+  { part: 'body', label: '+ 身体' },
+  { part: 'leftArm', label: '+ 左爪' },
+  { part: 'rightArm', label: '+ 右爪' },
+];
+
+function hslToHex(h: number, s: number, l: number): string {
+  const sn = s / 100;
+  const ln = l / 100;
+  const c = (1 - Math.abs(2 * ln - 1)) * sn;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = ln - c / 2;
+  const seg = Math.floor(h / 60) % 6;
+  const rgb: [number, number, number] =
+    seg === 0 ? [c, x, 0] :
+    seg === 1 ? [x, c, 0] :
+    seg === 2 ? [0, c, x] :
+    seg === 3 ? [0, x, c] :
+    seg === 4 ? [x, 0, c] :
+    [c, 0, x];
+  const to2 = (v: number) => Math.round((v + m) * 255).toString(16).padStart(2, '0');
+  return `#${to2(rgb[0])}${to2(rgb[1])}${to2(rgb[2])}`;
+}
+
+function renderSkinEditor(): void {
+  if (!skinEditorEl) return;
+  skinEditorEl.innerHTML = '';
+  if (!draftSkin) return;
+  const resolved = resolveCustomSkin(draftSkin) as unknown as Record<string, unknown>;
+
+  const colorLabel = document.createElement('div');
+  colorLabel.className = 'skin-group-label';
+  colorLabel.textContent = '点色块，再点色拾器';
+  skinEditorEl.appendChild(colorLabel);
+
+  const fields = document.createElement('div');
+  fields.className = 'skin-fields';
+  for (const def of SKIN_COLOR_FIELDS) {
+    const cell = document.createElement('button');
+    cell.type = 'button';
+    cell.className = 'skin-field';
+    cell.dataset.skinfield = def.field;
+    cell.title = def.label;
+    if (armedField === def.field) cell.classList.add('armed');
+
+    const lab = document.createElement('span');
+    lab.className = 'skin-field-label';
+    lab.textContent = def.label;
+
+    const sw = document.createElement('span');
+    sw.className = 'skin-swatch';
+    const val = resolved[def.field];
+    sw.style.background = typeof val === 'string' ? val : 'rgba(255, 255, 255, 0.12)';
+
+    cell.appendChild(lab);
+    cell.appendChild(sw);
+    fields.appendChild(cell);
+  }
+  skinEditorEl.appendChild(fields);
+
+  const picker = document.createElement('div');
+  picker.className = 'skin-picker';
+  picker.title = 'Pick a color for the highlighted field';
+  skinEditorEl.appendChild(picker);
+  picker.addEventListener('click', (e) => {
+    if (!armedField || !draftSkin) return;
+    const rect = picker.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    const hx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const hy = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    (draftSkin as unknown as Record<string, unknown>)[armedField] =
+      hslToHex(Math.round(hx * 360), 100, Math.round((1 - hy) * 100));
+    armedField = null;
+    void commitDraft();
+  });
+
+  const patternLabel = document.createElement('div');
+  patternLabel.className = 'skin-group-label';
+  patternLabel.textContent = '花纹与开关';
+  skinEditorEl.appendChild(patternLabel);
+
+  const patternPills = document.createElement('div');
+  patternPills.className = 'skin-pills';
+  for (const p of SKIN_PATTERNS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'skin-pill';
+    btn.dataset.skinpattern = p;
+    btn.textContent = SKIN_PATTERN_LABELS[p];
+    btn.classList.toggle('active', (draftSkin.pattern ?? 'solid') === p);
+    patternPills.appendChild(btn);
+  }
+  for (const tg of SKIN_TOGGLES) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'skin-pill';
+    btn.dataset.skintoggle = tg.field;
+    btn.textContent = tg.label;
+    btn.classList.toggle('active', Boolean((draftSkin as unknown as Record<string, unknown>)[tg.field]));
+    patternPills.appendChild(btn);
+  }
+  skinEditorEl.appendChild(patternPills);
+
+  const spotLabel = document.createElement('div');
+  spotLabel.className = 'skin-group-label';
+  spotLabel.textContent = `斑点（${(draftSkin.spots ?? []).length}）`;
+  skinEditorEl.appendChild(spotLabel);
+
+  const spotPills = document.createElement('div');
+  spotPills.className = 'skin-pills';
+  for (const sp of SPOT_PARTS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'skin-pill';
+    btn.dataset.skinspot = sp.part;
+    btn.textContent = sp.label;
+    spotPills.appendChild(btn);
+  }
+  const clearSpots = document.createElement('button');
+  clearSpots.type = 'button';
+  clearSpots.className = 'skin-pill';
+  clearSpots.dataset.skinspot = 'clear';
+  clearSpots.textContent = '− 清除斑点';
+  spotPills.appendChild(clearSpots);
+  skinEditorEl.appendChild(spotPills);
+}
+
+function cloneSkin(cat: CatSkinConfig): CatSkinConfig {
+  return {
+    ...cat,
+    spots: Array.isArray(cat.spots) ? cat.spots.map((s) => ({ ...s })) : [],
+  };
+}
+
+function seedSkinDraft(): void {
+  const active = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+  if (!active) {
+    draftSkin = null;
+    skinBaseline = null;
+  } else {
+    draftSkin = cloneSkin(active);
+    skinBaseline = cloneSkin(active);
+  }
+  armedField = null;
+  skinDraftDirty = false;
+  renderSkinEditor();
+}
+
+async function commitDraft(): Promise<void> {
+  if (!draftSkin || skinBusy) return;
+  const draft = draftSkin;
+  skinBusy = true;
+  // 保存后的 cats.json 广播不得重置草稿，否则「放弃」只能回到已修改的外观
+  skinDraftDirty = true;
+  try {
+    const saved = await invoke<CatSkinConfig>('upsert_cat', { cat: draft });
+    draftSkin = cloneSkin(saved);
+  } catch (err) {
+    console.error('Failed to save cat appearance:', err);
+  } finally {
+    skinBusy = false;
+    renderSkinEditor();
   }
 }
 
-function syncDisplaySelectTooltip(): void {
-  if (!displaySelectEl) return;
-  const selectedOpt = displaySelectEl.options[displaySelectEl.selectedIndex];
-  displaySelectEl.title = selectedOpt?.textContent ?? '';
+function discardSkinDraft(): void {
+  if (!skinBaseline) return;
+  draftSkin = cloneSkin(skinBaseline);
+  armedField = null;
+  void commitDraft();
 }
 
-function syncDisplaySelectorUI(): void {
-  if (!displaySelectRowEl || !displaySelectEl) return;
-  const shouldShow =
-    displaySelectorState.supported &&
-    (displaySelectorState.displays.length > 1 || Boolean(displaySelectorState.selectedId));
-  displaySelectRowEl.classList.toggle('hidden', !shouldShow);
-  if (!shouldShow) {
-    displaySelectEl.title = '';
+async function resetSkinToFactory(): Promise<void> {
+  const active = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+  if (!active) return;
+  try {
+    await invoke('reset_cat', { id: active.id });
+  } catch (err) {
+    console.error('Failed to reset cat appearance:', err);
     return;
   }
-
-  const currentVal = displaySelectorState.selectedId ?? '';
-  displaySelectEl.innerHTML = '';
-
-  const freeOpt = document.createElement('option');
-  freeOpt.value = '';
-  freeOpt.textContent = t('menu.display_free');
-  displaySelectEl.appendChild(freeOpt);
-
-  for (const d of displaySelectorState.displays) {
-    const opt = document.createElement('option');
-    opt.value = d.id;
-    const role = d.primary ? t('menu.display_primary') : t('menu.display_nth', { n: d.index });
-    opt.textContent = d.name ? `${d.name} (${role})` : role;
-    displaySelectEl.appendChild(opt);
-  }
-
-  displaySelectEl.value = currentVal;
-  syncDisplaySelectTooltip();
+  try {
+    const latest = await invoke<CatSkinConfig[]>('get_cats');
+    if (Array.isArray(latest) && latest.length > 0) catList = latest;
+  } catch {}
+  seedSkinDraft();
+  syncUI();
 }
 
 function syncUI(): void {
@@ -720,8 +852,6 @@ function syncUI(): void {
   if (autostartAdminWrapEl) {
     autostartAdminWrapEl.classList.toggle('hidden', !adminStatus.supported);
   }
-  syncPetRuntimeUI();
-  syncDisplaySelectorUI();
   setToggleSwitch('sw-mcp', settings.mcpEnabled);
   setToggleSwitch('sw-obs', Boolean(settings.obsEnabled));
   setToggleSwitch('sw-obs-hide', Boolean(settings.obsEnabled && settings.obsHidePet));
@@ -869,6 +999,7 @@ function syncUI(): void {
 
   const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
   renderBreedPills();
+  renderSkinEditor();
 
   const renderMode = settings.renderMode === '2d' ? '2d' : '3d';
   const collarColor =
@@ -888,47 +1019,13 @@ function syncUI(): void {
   });
 
   const isDafeiyu = settings.catBreed === 'dafeiyu';
-  const curBreedId = (settings.catBreed || 'black').trim();
-  const activeTagEntry: CatNameTagEntry = resolveCatNameTagEntry(
-    curBreedId,
-    settings.catNameTags,
-    activeCat?.name,
-    activeCat?.builtin !== false,
-  );
-  const breedSwitched = lastSyncedTagBreed !== curBreedId;
-  lastSyncedTagBreed = curBreedId;
-
   document.getElementById('style-card')?.classList.toggle('hidden', isDafeiyu);
   document.getElementById('render-mode-row')?.classList.toggle('hidden', isDafeiyu);
   document.getElementById('treat-card')?.classList.toggle('hidden', isDafeiyu);
   const collarRowEl = document.getElementById('collar-row');
   if (collarRowEl) {
-    collarRowEl.classList.toggle('hidden', isDafeiyu);
+    collarRowEl.classList.toggle('hidden', renderMode === '2d' || isDafeiyu);
   }
-  if (nameTagRowEl) {
-    nameTagRowEl.classList.toggle('hidden', isDafeiyu);
-  }
-  if (
-    nameTagInputEl &&
-    (breedSwitched || (!nameTagComposing && document.activeElement !== nameTagInputEl))
-  ) {
-    nameTagInputEl.value = activeTagEntry.name;
-  }
-  if (nameTagClearBtnEl) {
-    const displayedVal = nameTagInputEl ? nameTagInputEl.value.trim() : activeTagEntry.name;
-    nameTagClearBtnEl.classList.toggle('hidden', displayedVal.length === 0);
-  }
-  if (nameTagMatRowEl) {
-    nameTagMatRowEl.classList.toggle(
-      'hidden',
-      isDafeiyu || activeTagEntry.name.length === 0 || collarColor === 'none',
-    );
-  }
-  document.querySelectorAll<HTMLButtonElement>('[data-tagmat]').forEach((btn) => {
-    const isActive = btn.dataset.tagmat === activeTagEntry.material;
-    btn.classList.toggle('active', isActive);
-    btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
-  });
 
   const headphoneMode =
     settings.headphoneMode === 'auto' || settings.headphoneMode === 'on'
@@ -971,6 +1068,12 @@ function syncUI(): void {
   const gamepadRowEl = document.getElementById('gamepad-row');
   if (gamepadRowEl) {
     gamepadRowEl.classList.toggle('hidden', isDafeiyu);
+  }
+
+  // 大肥鱼 renders from sprites, not from CatSkinConfig fields.
+  const skinEditorRowEl = document.getElementById('skin-editor-row');
+  if (skinEditorRowEl) {
+    skinEditorRowEl.classList.toggle('hidden', settings.catBreed === 'dafeiyu');
   }
 
   const headerEl = document.getElementById('menu-header');
@@ -1150,14 +1253,15 @@ async function triggerManualUpdateCheck(): Promise<void> {
       renderFooterUpdateState(`⬆ ${t('menu.update_ready', { ver: info.latestVersion })}`, true);
     } else {
       cachedUpdateInfo = info;
-      renderFooterUpdateState(`✓ v${info.currentVersion}`, false);
+      const label = info.installKind === 'source-checkout' ? info.notesSummary : `✓ v${info.currentVersion}`;
+      renderFooterUpdateState(label, false);
       setTimeout(() => {
         renderFooterUpdateState();
       }, 2200);
     }
-  } catch {
+  } catch (err) {
     updateBusy = false;
-    renderFooterUpdateState('⚠ Retry', false);
+    renderFooterUpdateState(`⚠ ${String(err)}`, false);
     setTimeout(() => {
       renderFooterUpdateState();
     }, 2200);
@@ -1165,7 +1269,7 @@ async function triggerManualUpdateCheck(): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
-  if (!isWindowsPlatform()) {
+  if (isMacPlatform()) {
     const shortcutBtn = document.getElementById('btn-desktop-shortcut');
     if (shortcutBtn) shortcutBtn.classList.add('hidden');
     const actionRow = document.getElementById('sys-action-row');
@@ -1183,7 +1287,7 @@ async function bootstrap(): Promise<void> {
     const tabBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-tab]');
     if (tabBtn) {
       const next = tabBtn.dataset.tab;
-      if (next === 'appearance' || next === 'interact' || next === 'system') {
+      if (next === 'appearance' || next === 'skin' || next === 'interact' || next === 'system') {
         switchTab(next);
       }
       return;
@@ -1201,11 +1305,59 @@ async function bootstrap(): Promise<void> {
     }
 
     const target = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-action], [data-emotion], [data-treatflavor], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma]',
+      '[data-action], [data-emotion], [data-treatflavor], [data-breed], [data-rendermode], [data-collar], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma], [data-skinfield], [data-skinpattern], [data-skintoggle], [data-skinspot]',
     );
     if (!target) return;
 
     void initReadyPromise.then(() => {
+      const skinFieldAttr = target.dataset.skinfield;
+      if (skinFieldAttr) {
+        armedField = skinFieldAttr;
+        renderSkinEditor();
+        return;
+      }
+
+      const skinPatternAttr = target.dataset.skinpattern as CatPattern | undefined;
+      if (skinPatternAttr && SKIN_PATTERNS.includes(skinPatternAttr)) {
+        if (!draftSkin) return;
+        draftSkin.pattern = skinPatternAttr;
+        void commitDraft();
+        return;
+      }
+
+      const skinToggleAttr = target.dataset.skintoggle;
+      if (skinToggleAttr === 'tailStripes' || skinToggleAttr === 'eyeCatchlight') {
+        if (!draftSkin) return;
+        const rec = draftSkin as unknown as Record<string, unknown>;
+        rec[skinToggleAttr] = !Boolean(rec[skinToggleAttr]);
+        void commitDraft();
+        return;
+      }
+
+      const skinSpotAttr = target.dataset.skinspot;
+      if (skinSpotAttr && draftSkin) {
+        if (skinSpotAttr === 'clear') {
+          draftSkin.spots = [];
+        } else {
+          const existing = draftSkin.spots ?? [];
+          const resolved = resolveCustomSkin(draftSkin);
+          draftSkin.spots = [
+            ...existing,
+            {
+              part: skinSpotAttr as CatSpot['part'],
+              x: -0.5 + (existing.length % 4) * 0.33,
+              y: -0.3 + Math.floor(existing.length / 4) * 0.3,
+              rx: 0.16,
+              ry: 0.12,
+              color: resolved.furSecondaryColor,
+              opacity: 0.85,
+            },
+          ];
+        }
+        void commitDraft();
+        return;
+      }
+
       const treatFlavorAttr = target.dataset.treatflavor;
       if (
         treatFlavorAttr === 'tuna' ||
@@ -1279,27 +1431,6 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
-      const tagMatAttr = target.dataset.tagmat;
-      if (isNameTagMaterial(tagMatAttr)) {
-        const curId = (settings.catBreed || 'black').trim();
-        if (curId !== 'dafeiyu') {
-          const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
-          const curEntry = resolveCatNameTagEntry(
-            curId,
-            settings.catNameTags,
-            activeCat?.name,
-            activeCat?.builtin !== false,
-          );
-          void applySettingsPatch({
-            catNameTags: {
-              ...(settings.catNameTags ?? {}),
-              [curId]: { name: curEntry.name, material: tagMatAttr },
-            },
-          });
-        }
-        return;
-      }
-
       const pointer = target.dataset.pointer;
       if (pointer === 'mouse' || pointer === 'trackpad') {
         void applySettingsPatch({ trackpadEnabled: pointer === 'trackpad' });
@@ -1337,11 +1468,6 @@ async function bootstrap(): Promise<void> {
 
       const breedAttr = target.dataset.breed;
       if (breedAttr) {
-        if (nameTagDebounceTimer !== null) {
-          window.clearTimeout(nameTagDebounceTimer);
-          nameTagDebounceTimer = null;
-        }
-        nameTagComposing = false;
         void applySettingsPatch({ catBreed: breedAttr });
         return;
       }
@@ -1384,34 +1510,6 @@ async function bootstrap(): Promise<void> {
           break;
         case 'toggle-top':
           void applySettingsPatch({ alwaysOnTop: !settings.alwaysOnTop });
-          break;
-        case 'restore-pet-status':
-          void invoke<PetRuntimeStatus>('set_pet_visible_from_menu', { visible: true })
-            .then((next) => {
-              petRuntimeStatus = next;
-              syncPetRuntimeUI();
-            })
-            .catch(() => {});
-          break;
-        case 'toggle-pet-visible': {
-          const currentlyVisible = petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard;
-          void invoke<PetRuntimeStatus>('set_pet_visible_from_menu', {
-            visible: !currentlyVisible,
-          })
-            .then((next) => {
-              petRuntimeStatus = next;
-              syncPetRuntimeUI();
-            })
-            .catch(() => {});
-          break;
-        }
-        case 'toggle-pause-guard':
-          void invoke<PetRuntimeStatus>('toggle_pause_guard_from_menu')
-            .then((next) => {
-              petRuntimeStatus = next;
-              syncPetRuntimeUI();
-            })
-            .catch(() => {});
           break;
         case 'toggle-yield-fullscreen':
           void applySettingsPatch({ yieldOnFullscreen: !settings.yieldOnFullscreen });
@@ -1474,6 +1572,12 @@ async function bootstrap(): Promise<void> {
         case 'open-tail-picker':
           void invoke('open_tail_picker_from_menu');
           break;
+        case 'discard-skin':
+          discardSkinDraft();
+          break;
+        case 'reset-skin':
+          void resetSkinToFactory();
+          break;
         case 'feed-treat':
           void invoke('start_treat_feed_from_menu', {
             flavor: normalizeTreatFlavor(settings.treatFlavor),
@@ -1516,171 +1620,18 @@ async function bootstrap(): Promise<void> {
     });
   }
 
-  if (displaySelectEl) {
-    displaySelectEl.addEventListener('change', () => {
-      syncDisplaySelectTooltip();
-      const nextId = displaySelectEl.value || null;
-      void initReadyPromise.then(() =>
-        invoke<DisplaySelectorState>('select_display_from_menu', { displayId: nextId })
-          .then((next) => {
-            displaySelectorState = next;
-            syncDisplaySelectorUI();
-          })
-          .catch(() => {}),
-      );
-    });
-  }
-
-  const commitNameTagInput = (immediate: boolean) => {
-    if (!nameTagInputEl) return;
-    if (nameTagClearBtnEl) {
-      nameTagClearBtnEl.classList.toggle('hidden', nameTagInputEl.value.trim().length === 0);
-    }
-    if (nameTagDebounceTimer !== null) {
-      window.clearTimeout(nameTagDebounceTimer);
-      nameTagDebounceTimer = null;
-    }
-    const flush = () => {
-      nameTagDebounceTimer = null;
-      const curId = (settings.catBreed || 'black').trim();
-      if (curId === 'dafeiyu') return;
-      const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
-      const curEntry = resolveCatNameTagEntry(
-        curId,
-        settings.catNameTags,
-        activeCat?.name,
-        activeCat?.builtin !== false,
-      );
-      const clean = sanitizeTagName(nameTagInputEl.value);
-      if (clean === curEntry.name) {
-        return;
-      }
-      const curCollar =
-        settings.collarColor === 'red' ||
-        settings.collarColor === 'blue' ||
-        settings.collarColor === 'pink' ||
-        settings.collarColor === 'green'
-          ? settings.collarColor
-          : 'none';
-      const nextTags: CatNameTagMap = {
-        ...(settings.catNameTags ?? {}),
-        [curId]: { name: clean, material: curEntry.material },
-      };
-      const patch: Partial<AppSettings> = { catNameTags: nextTags };
-      if (clean.length > 0 && curCollar === 'none') {
-        patch.collarColor = 'red';
-      }
-      void initReadyPromise.then(() => applySettingsPatch(patch));
-    };
-    if (immediate) {
-      flush();
-    } else {
-      nameTagDebounceTimer = window.setTimeout(flush, 150);
-    }
-  };
-
-  if (nameTagInputEl) {
-    nameTagInputEl.addEventListener('compositionstart', () => {
-      nameTagComposing = true;
-    });
-    nameTagInputEl.addEventListener('compositionend', () => {
-      nameTagComposing = false;
-      commitNameTagInput(true);
-    });
-    nameTagInputEl.addEventListener('input', () => {
-      if (nameTagComposing) {
-        if (nameTagClearBtnEl) {
-          nameTagClearBtnEl.classList.toggle('hidden', nameTagInputEl.value.trim().length === 0);
-        }
-        return;
-      }
-      commitNameTagInput(false);
-    });
-    nameTagInputEl.addEventListener('blur', () => {
-      if (nameTagComposing) return;
-      const clean = sanitizeTagName(nameTagInputEl.value);
-      nameTagInputEl.value = clean;
-      commitNameTagInput(true);
-    });
-    nameTagInputEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.isComposing && !nameTagComposing) {
-        e.preventDefault();
-        const clean = sanitizeTagName(nameTagInputEl.value);
-        nameTagInputEl.value = clean;
-        commitNameTagInput(true);
-        nameTagInputEl.blur();
-      } else if (e.key === 'Escape') {
-        e.stopPropagation();
-        if (!e.isComposing && !nameTagComposing) {
-          nameTagInputEl.blur();
-        }
-      }
-    });
-  }
-
-  if (nameTagClearBtnEl) {
-    nameTagClearBtnEl.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (nameTagDebounceTimer !== null) {
-        window.clearTimeout(nameTagDebounceTimer);
-        nameTagDebounceTimer = null;
-      }
-      nameTagComposing = false;
-      if (nameTagInputEl) {
-        nameTagInputEl.value = '';
-      }
-      const curId = (settings.catBreed || 'black').trim();
-      if (curId === 'dafeiyu') return;
-      const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
-      const curEntry = resolveCatNameTagEntry(
-        curId,
-        settings.catNameTags,
-        activeCat?.name,
-        activeCat?.builtin !== false,
-      );
-      void initReadyPromise.then(() =>
-        applySettingsPatch({
-          catNameTags: {
-            ...(settings.catNameTags ?? {}),
-            [curId]: { name: '', material: curEntry.material },
-          },
-        }),
-      );
-    });
-  }
-
   let inTauri = true;
   try {
-    const [
-      loadedSettings,
-      loadedCats,
-      ver,
-      cachedUpd,
-      resolvedLoc,
-      loadedAdmin,
-      loadedRuntime,
-      loadedDisplays,
-    ] = await Promise.all([
+    const [loadedSettings, loadedCats, ver, cachedUpd, resolvedLoc, loadedAdmin] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
       invoke<string>('get_app_version'),
       invoke<UpdateInfo | null>('get_cached_update_info').catch(() => null),
       invoke<string>('get_resolved_locale').catch(() => ''),
       invoke<AdminStatus>('get_admin_status').catch(() => ({ supported: false, elevated: false })),
-      invoke<PetRuntimeStatus>('get_pet_runtime_status').catch(() => ({
-        visible: true,
-        pausedGuard: false,
-      })),
-      invoke<DisplaySelectorState>('get_display_selector_state').catch(() => ({
-        supported: false,
-        selectedId: null,
-        displays: [],
-      })),
     ]);
     settings = loadedSettings;
     adminStatus = loadedAdmin;
-    petRuntimeStatus = loadedRuntime;
-    displaySelectorState = loadedDisplays;
     if (Array.isArray(loadedCats) && loadedCats.length > 0) {
       catList = loadedCats;
     }
@@ -1699,10 +1650,7 @@ async function bootstrap(): Promise<void> {
     // Allow static browser layout verification via ?lang=en-US&tab=system&obs=1&tail=custom
     const params = new URLSearchParams(window.location.search);
     const qLang = params.get('lang');
-    if (qLang) {
-      settings.language = qLang;
-      setActiveLocale(settings.language, resolvedBackendLocale);
-    }
+    if (qLang) settings.language = qLang;
     if (params.get('obs') === '1') settings.obsEnabled = true;
     if (params.get('live') === '1') settings.liveCaptureEnabled = true;
     if (params.get('mcp') === '0') settings.mcpEnabled = false;
@@ -1712,33 +1660,6 @@ async function bootstrap(): Promise<void> {
     }
     const qBreed = params.get('breed');
     if (qBreed) settings.catBreed = qBreed;
-    const qMode = params.get('mode');
-    if (qMode === '2d' || qMode === '3d') settings.renderMode = qMode;
-    const qCollar = params.get('collar');
-    if (
-      qCollar === 'none' ||
-      qCollar === 'red' ||
-      qCollar === 'blue' ||
-      qCollar === 'pink' ||
-      qCollar === 'green'
-    ) {
-      settings.collarColor = qCollar;
-    }
-    const qNameTag = params.get('nametag');
-    const qTagMat = params.get('tagmat');
-    if (qNameTag !== null || isNameTagMaterial(qTagMat)) {
-      const targetId = (settings.catBreed || 'black').trim();
-      const baseEntry = resolveCatNameTagEntry(targetId, settings.catNameTags);
-      const nextName = qNameTag !== null ? sanitizeTagName(qNameTag) : baseEntry.name;
-      const nextMat = isNameTagMaterial(qTagMat) ? qTagMat : baseEntry.material;
-      settings.catNameTags = {
-        ...(settings.catNameTags ?? {}),
-        [targetId]: { name: nextName, material: nextMat },
-      };
-      if (nextName && settings.collarColor === 'none') {
-        settings.collarColor = 'red';
-      }
-    }
     const qTab = params.get('tab');
     if (qTab === 'appearance' || qTab === 'interact' || qTab === 'system') activeTab = qTab;
     if (params.get('muted') === '1') settings.soundMuted = true;
@@ -1774,6 +1695,7 @@ async function bootstrap(): Promise<void> {
       });
     }
   }
+  seedSkinDraft();
   syncUI();
   renderFooterUpdateState();
   switchTab(activeTab);
@@ -1876,14 +1798,7 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
-    if (
-      e.key === 'Escape' &&
-      !e.isComposing &&
-      !nameTagComposing &&
-      document.activeElement !== nameTagInputEl
-    ) {
-      closeMenu();
-    }
+    if (e.key === 'Escape') closeMenu();
   });
 
   if (scaleSliderEl) {
@@ -1986,38 +1901,11 @@ async function bootstrap(): Promise<void> {
   if (!inTauri) return;
 
   await listen<AppSettings>('kuro-settings', (ev) => {
-    const prevWinDisplayId = settings.windowsDisplayId ?? null;
-    const prevMacDisplayId = settings.displayId ?? null;
+    const prevBreed = settings.catBreed;
     settings = ev.payload;
-    const nextWinDisplayId = settings.windowsDisplayId ?? null;
-    const nextMacDisplayId = settings.displayId ?? null;
+    // 切换猫时重新开始调色，草稿不得留在上一猫
+    if (prevBreed !== settings.catBreed) seedSkinDraft();
     syncUI();
-    if (
-      prevWinDisplayId !== nextWinDisplayId ||
-      prevMacDisplayId !== nextMacDisplayId
-    ) {
-      void invoke<DisplaySelectorState>('get_display_selector_state')
-        .then((next) => {
-          displaySelectorState = next;
-          syncDisplaySelectorUI();
-        })
-        .catch(() => {});
-    }
-  });
-
-  await listen<boolean>('kuro-pet-visibility', (ev) => {
-    petRuntimeStatus = { ...petRuntimeStatus, visible: Boolean(ev.payload) };
-    syncPetRuntimeUI();
-  });
-
-  await listen<boolean>('kuro-pause-guard', (ev) => {
-    const paused = Boolean(ev.payload);
-    petRuntimeStatus = {
-      ...petRuntimeStatus,
-      pausedGuard: paused,
-      visible: paused ? false : petRuntimeStatus.visible,
-    };
-    syncPetRuntimeUI();
   });
 
   await listen<string>('kuro-pause-hotkey-status', (ev) => {
@@ -2031,6 +1919,7 @@ async function bootstrap(): Promise<void> {
   await listen<CatSkinConfig[]>('kuro-cats', (ev) => {
     if (Array.isArray(ev.payload) && ev.payload.length > 0) {
       catList = ev.payload;
+      if (!skinDraftDirty) seedSkinDraft();
       syncUI();
     }
   });
@@ -2057,34 +1946,15 @@ async function bootstrap(): Promise<void> {
 
   await listen('kuro-menu-opened', async () => {
     try {
-      const [
-        latestSettings,
-        latestCats,
-        cachedUpd,
-        resolvedLoc,
-        hkStatus,
-        latestRuntime,
-        latestDisplays,
-      ] = await Promise.all([
+      const [latestSettings, latestCats, cachedUpd, resolvedLoc, hkStatus] = await Promise.all([
         invoke<AppSettings>('get_settings'),
         invoke<CatSkinConfig[]>('get_cats'),
         invoke<UpdateInfo | null>('get_cached_update_info').catch(() => null),
         invoke<string>('get_resolved_locale').catch(() => ''),
         invoke<string>('get_pause_hotkey_status').catch(() => 'active'),
-        invoke<PetRuntimeStatus>('get_pet_runtime_status').catch(() => petRuntimeStatus),
-        invoke<DisplaySelectorState>('get_display_selector_state').catch(
-          () => displaySelectorState,
-        ),
       ]);
       settings = latestSettings;
-      petRuntimeStatus = latestRuntime;
-      displaySelectorState = latestDisplays;
       recordingPauseHotkey = false;
-      nameTagComposing = false;
-      if (nameTagDebounceTimer !== null) {
-        window.clearTimeout(nameTagDebounceTimer);
-        nameTagDebounceTimer = null;
-      }
       if (hkStatus === 'active' || hkStatus === 'conflict' || hkStatus === 'disabled') {
         pauseHotkeyStatus = hkStatus;
       }
@@ -2097,6 +1967,7 @@ async function bootstrap(): Promise<void> {
       if (resolvedLoc) {
         resolvedBackendLocale = resolvedLoc;
       }
+      seedSkinDraft();
       syncUI();
       renderFooterUpdateState();
       if (tabBodyEl) tabBodyEl.scrollTop = 0;

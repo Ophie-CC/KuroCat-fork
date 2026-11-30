@@ -190,8 +190,6 @@ object KuroPrefs {
             put("tailKeyMode", getTailKeyMode(ctx))
             put("fpsCap", getFpsCap(ctx))
             put("showMouse", isShowMouse(ctx))
-            put("language", getLanguage(ctx))
-            put("resolvedLocale", KuroI18n.resolveLocale(ctx))
         }.toString()
     }
 }
