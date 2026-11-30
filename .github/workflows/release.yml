@@ -28,6 +28,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       draft: ${{ steps.version.outputs.draft }}
+      build: ${{ steps.version.outputs.build }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -38,6 +39,7 @@ jobs:
         shell: bash
         env:
           REQUESTED_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="v$(node -p "require('./package.json').version")"
           TAG="${REQUESTED_TAG:-$VERSION}"
@@ -52,12 +54,29 @@ jobs:
             echo "Release tag $TAG must match package version $VERSION." >&2
             exit 1
           fi
+          BUILD=true
+          if [[ "$DRAFT" == true ]]; then
+            if STATE=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>&1); then
+              if [[ "$STATE" == false ]]; then
+                echo "Release $TAG is already published. Skipping duplicate builds."
+                BUILD=false
+                DRAFT=false
+              elif [[ "$STATE" != true ]]; then
+                echo "Unexpected release status for $TAG." >&2
+                exit 1
+              fi
+            elif [[ "$STATE" != 'release not found' && "$STATE" != *'(HTTP 404)' ]]; then
+              echo "Could not check the status of $TAG: $STATE" >&2
+              exit 1
+            fi
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: prepare
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.linux_only || inputs.macos_only)) }}
+    if: ${{ needs.prepare.outputs.build == 'true' && !(github.event_name == 'workflow_dispatch' && (inputs.linux_only || inputs.macos_only)) }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -106,7 +125,7 @@ jobs:
 
   build-macos:
     needs: prepare
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.linux_only) }}
+    if: ${{ needs.prepare.outputs.build == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.linux_only) }}
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -174,7 +193,7 @@ jobs:
 
   build-linux:
     needs: prepare
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.macos_only) }}
+    if: ${{ needs.prepare.outputs.build == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.macos_only) }}
     strategy:
       fail-fast: false
       matrix:
